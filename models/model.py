@@ -8,7 +8,7 @@ from config import FIELD_FEATURE_COUNT, MONSTER_COUNT
 class PhasePreservingLinearMHA(nn.Module):
     """
     线性注意力 + 相位保持
-    — 线性注意力使用 φ(x)=elu(x)+1 作为核特征映射，将 O(L²d) 降为 O(Ld²)，
+    — 线性注意力使用 φ(x)=relu(x)+1 作为核特征映射，将 O(L²d) 降为 O(Ld²)，
       引入强低秩平滑先验，在小数据下防止过拟合到少数关键交互。
     — 相位保持将注意力输出投影回 query 方向，只保留沿 query 的分量，
       强制模型以查询为中心聚合信息，是一种额外的几何正则化。
@@ -150,14 +150,22 @@ class UnitAwareTransformer(nn.Module):
     - 局部残差 FFN 提供非线性微扰，补充基础战斗力。
     - 敌方注意力：左方单位关注右方单位（跨阵营），实现克制关系建模。
     - 友方注意力：同阵营内单位互相关注，实现协同/互补建模。
-    - 多层堆叠，最后以 L2 范数之和作为总战力，sigmoid 输出胜率。
+    - 用各单位自身的 RMS 缩放注意力残差，使克制和协同产生的修正随自身战力变化。
+    - 以 L2 范数之和作为总战力，按双方总战力的平方根缩放战力差，再用 sigmoid 输出胜率。
     - 不进行 LayerNorm，以保留向量模长作为战斗力度量（归一化会破坏模长的物理含义）。
     """
-    def __init__(self, num_units, embed_dim=256, num_heads=4, num_layers=3, dropout=0.3):
+    def __init__(self, num_units, embed_dim=256, num_heads=4, num_layers=3, dropout=0.3,
+                 *, alpha=1.0, beta=1.0, k=1.0, gamma=0.5):
         super().__init__()
         self.num_units = num_units
         self.embed_dim = embed_dim
         self.num_layers = num_layers
+        # α 控制修正幅度，β 控制修正量对单位自身战力的依赖程度。
+        self.alpha = alpha
+        self.beta = beta
+        # k 控制胜率对战力差的敏感度，γ 控制战斗规模对胜率的影响。
+        self.k = k
+        self.gamma = gamma
 
         # 嵌入层：为每种怪物和场地特征学习一个稠密向量
         self.unit_embed = nn.Embedding(num_units, embed_dim)
@@ -178,6 +186,12 @@ class UnitAwareTransformer(nn.Module):
             self.enemy_ffn.append(ResidualFFN(embed_dim, dropout))
             self.friend_attentions.append(PhasePreservingLinearMHA(embed_dim, num_heads, dropout))
             self.friend_ffn.append(ResidualFFN(embed_dim, dropout))
+
+    def _attention_residual(self, feat, delta):
+        # 沿特征维计算每种单位的均方根，使修正幅度与单位自身的特征尺度相匹配。
+        # 保留加法残差，既让原始战力直接传到下一层，也允许交互改变特征方向。
+        rms = feat.float().square().mean(dim=-1, keepdim=True).clamp_min(1e-8).sqrt()
+        return feat + self.alpha * rms.pow(self.beta) * delta
 
     def forward(self, left_signs, left_counts, right_signs, right_counts):
         # 取每方数量最多的 k 个单位（最多 4 个，覆盖 3 怪物 + 1 场地）
@@ -206,8 +220,7 @@ class UnitAwareTransformer(nn.Module):
             # ---- 敌方注意力 ----
             # 构建四组跨阵营交互：(left_feat, right_base)、(left_base, right_feat)、
             # (right_feat, left_base)、(right_base, left_feat)。
-            # 实验表明这种精简的交叉组合比全量组合更高效，且能明确区分“我方看敌方特征”
-            # 与“我方特征被敌方关注”两种方向。
+            # 将单位种类与数量加权后的战力交叉配对，分别刻画敌方种类和规模对我方的影响。
             q_enemy = torch.cat([left_feat, left_base, right_feat, right_base], dim=0)
             k_enemy = torch.cat([right_base, right_feat, left_base, left_feat], dim=0)
             mask_enemy = torch.cat([right_mask.repeat(2, 1), left_mask.repeat(2, 1)], dim=0)
@@ -218,8 +231,8 @@ class UnitAwareTransformer(nn.Module):
             )
             # 拆分回 4 组结果，对应地加到各自的特征上
             out_enemy = out_enemy.unflatten(0, (4, B))
-            left_feat = left_feat + out_enemy[:2].sum(dim=0)
-            right_feat = right_feat + out_enemy[2:].sum(dim=0)
+            left_feat = self._attention_residual(left_feat, out_enemy[:2].sum(dim=0))
+            right_feat = self._attention_residual(right_feat, out_enemy[2:].sum(dim=0))
 
             # FFN 后处理
             left_feat = self.enemy_ffn[i](left_feat)
@@ -236,8 +249,8 @@ class UnitAwareTransformer(nn.Module):
                 key_padding_mask=mask_friend,
             )
             out_friend = out_friend.unflatten(0, (4, B))
-            left_feat = left_feat + out_friend[:2].sum(dim=0)
-            right_feat = right_feat + out_friend[2:].sum(dim=0)
+            left_feat = self._attention_residual(left_feat, out_friend[:2].sum(dim=0))
+            right_feat = self._attention_residual(right_feat, out_friend[2:].sum(dim=0))
 
             left_feat = self.friend_ffn[i](left_feat)
             right_feat = self.friend_ffn[i](right_feat)
@@ -253,5 +266,8 @@ class UnitAwareTransformer(nn.Module):
         L = (L_norms * left_mask).sum(dim=1)
         R = (R_norms * right_mask).sum(dim=1)
 
-        # sigmoid 输出胜率（R - L > 0 表示右侧优势，预测为右侧胜）
-        return torch.sigmoid(R - L)
+        # 假设各单位的随机波动近似独立，总战力的波动幅度随战斗规模的平方根增长。
+        # 用这一尺度衡量右方的战力优势，兼顾双方的相对强弱和参战规模。
+        # 双方均为空时限制分母的下界，使战力差为零时仍输出 0.5。
+        scale = (R + L).float().clamp_min(1e-6).pow(self.gamma)
+        return torch.sigmoid(self.k * (R - L) / scale)
